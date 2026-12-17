@@ -21,3 +21,14 @@ generated_cvs/
 
 # Fact-checker evaluation output (re-created on every run)
 tests/eval_cases/last_run.json
+
+# Terraform: provider downloads, local state and saved plans stay out of git (state lives in S3).
+# .terraform.lock.hcl IS committed: it pins provider versions.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+
+# Local document storage (STORAGE_BACKEND=local)
+storage/

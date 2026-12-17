@@ -170,6 +170,14 @@ class GapAssessment(BaseModel):
         description="Nice-to-have skills the profile shows no evidence for.")
 
 
+class DownloadLink(BaseModel):
+    """GET /documents/{id}/download: open `url` to download. It stops working after `expires_in` seconds."""
+    url: str
+    filename: str
+    expires_in: int
+    cached: bool  # True if the file was already rendered and stored; False if it was rendered just now
+
+
 # ---------- Structured CV (v8) ----------
 class CVJobDraft(BaseModel):
     ref: str = Field(description="The job's ref from the profile, e.g. 'job3'.")

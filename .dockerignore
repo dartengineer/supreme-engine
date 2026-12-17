@@ -13,3 +13,4 @@ tests/eval_cases/last_run.json
 .vscode/
 .idea/
 pdf_renderer/
+storage/

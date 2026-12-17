@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import settings
-from app.routers import applications, auth, documents, profile
+from app.routers import applications, auth, documents, files, profile
 from app.services import embeddings
 
 
@@ -26,6 +26,7 @@ app.include_router(auth.router)
 app.include_router(profile.router)
 app.include_router(applications.router)
 app.include_router(documents.router)
+app.include_router(files.router)
 
 
 @app.get("/", tags=["health"])

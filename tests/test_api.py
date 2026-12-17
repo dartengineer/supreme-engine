@@ -29,6 +29,9 @@ def _test_database_url() -> str:
 os.environ["DATABASE_URL"] = _test_database_url()  # must be set before the app is imported
 os.environ["SECRET_KEY"] = "test-secret-key-that-is-at-least-32-bytes-long"
 os.environ["WARM_UP_EMBEDDINGS"] = "false"  # tests use fake_embed, never the real model
+# Tests never touch real S3, whatever .env says: local storage in a temporary folder (moto fakes S3 where needed).
+os.environ["STORAGE_BACKEND"] = "local"
+os.environ.pop("AWS_PROFILE", None)
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -1267,10 +1270,34 @@ def test_pdf_passes_the_ats_text_extraction_check(template):
 
 
 # --- the download endpoint
+from app.services import storage  # noqa: E402
+
+_real_get_storage = storage.get_storage  # some tests replace it; the cache to clear belongs to the real one
+
+
+@pytest.fixture(autouse=True)
+def fresh_local_storage(tmp_path, monkeypatch):
+    """Each test gets its own empty storage folder: ids restart in every test, so a shared folder could serve
+    one test a file stored by another under the same key."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "storage_backend", "local")
+    monkeypatch.setattr(settings, "local_storage_dir", str(tmp_path / "storage"))
+    _real_get_storage.cache_clear()
+    yield
+    _real_get_storage.cache_clear()
+
 
 def _cv_document(client, h):
     app_id = client.post("/applications", json=APPLICATION, headers=h).json()["id"]
     return client.post(f"/applications/{app_id}/generate-cv", headers=h).json()
+
+
+def download(client, doc_id, headers, **params):
+    """Asks for a download link, then follows it (no login header: the link itself is the permission)."""
+    r = client.get(f"/documents/{doc_id}/download", params=params, headers=headers)
+    assert r.status_code == 200, r.text
+    link = r.json()
+    return link, client.get(link["url"])
 
 
 def test_download_cv_as_pdf_and_docx(client, fake_ai, monkeypatch):
@@ -1280,26 +1307,132 @@ def test_download_cv_as_pdf_and_docx(client, fake_ai, monkeypatch):
     doc = _cv_document(client, h)
     assert doc["data"]["name"] == "Ada Obi"
 
-    r = client.get(f"/documents/{doc['id']}/download?format=pdf&template=modern", headers=h)
-    assert r.status_code == 200 and r.content == b"%PDF-1.7 test"
-    assert r.headers["content-type"] == "application/pdf"
-    assert r.headers["content-disposition"] == 'attachment; filename="Ada_Obi_CV_Acme_v1.pdf"'
+    link, f = download(client, doc["id"], h, format="pdf", template="modern")
+    assert (link["filename"], link["expires_in"], link["cached"]) == ("Ada_Obi_CV_Acme_v1.pdf", 300, False)
+    assert f.status_code == 200 and f.content == b"%PDF-1.7 test"
+    assert f.headers["content-type"] == "application/pdf"
+    assert 'filename="Ada_Obi_CV_Acme_v1.pdf"' in f.headers["content-disposition"]
     assert "#0e6e6b" in sent_html[0]  # the modern template was used
 
-    r = client.get(f"/documents/{doc['id']}/download?format=docx", headers=h)
-    assert r.status_code == 200 and r.headers["content-disposition"].endswith('.docx"')
-    assert python_docx.Document(io.BytesIO(r.content)).paragraphs[0].text == "Ada Obi"
+    link, f = download(client, doc["id"], h, format="pdf", template="modern")
+    assert link["cached"] is True and len(sent_html) == 1  # stored file reused, not rendered again
+
+    link, f = download(client, doc["id"], h, format="docx")
+    assert link["filename"].endswith(".docx")
+    assert python_docx.Document(io.BytesIO(f.content)).paragraphs[0].text == "Ada Obi"
 
 
 def test_download_cover_letter(client, fake_letter):
     h = user_with_profile(client, name="Ada Obi")
     app_id = client.post("/applications", json=APPLICATION, headers=h).json()["id"]
     doc = client.post(f"/applications/{app_id}/generate-cover-letter", headers=h).json()
-    r = client.get(f"/documents/{doc['id']}/download?format=docx&template=compact", headers=h)  # template ignored
-    assert r.status_code == 200
-    assert 'filename="Ada_Obi_Cover_Letter_Acme_v1.docx"' in r.headers["content-disposition"]
-    text = "\n".join(p.text for p in python_docx.Document(io.BytesIO(r.content)).paragraphs)
+    link, f = download(client, doc["id"], h, format="docx", template="compact")  # template ignored
+    assert link["filename"] == "Ada_Obi_Cover_Letter_Acme_v1.docx"
+    text = "\n".join(p.text for p in python_docx.Document(io.BytesIO(f.content)).paragraphs)
     assert _in_order(text, ["Ada Obi", "Dear Acme Team,", "Test letter."])
+
+
+def test_local_links_are_signed_and_expire(client, fake_ai, monkeypatch):
+    monkeypatch.setattr(render, "html_to_pdf", lambda html: b"%PDF-1.7 test")
+    h = user_with_profile(client)
+    doc = _cv_document(client, h)
+    url = client.get(f"/documents/{doc['id']}/download", headers=h).json()["url"]
+    assert "/files/users/" in url
+    assert client.get(url).status_code == 200
+    assert client.get(url.replace("classic.pdf", "modern.pdf")).status_code == 403  # signed for one key only
+    assert client.get(url[:-4] + "0000").status_code == 403  # tampered signature
+
+    real_time = storage.time.time
+    monkeypatch.setattr(storage.time, "time", lambda: real_time() + 301)  # 5 minutes later
+    assert client.get(url).status_code == 403
+
+
+def test_deleting_a_document_deletes_its_files(client, fake_ai, monkeypatch):
+    monkeypatch.setattr(render, "html_to_pdf", lambda html: b"%PDF-1.7 test")
+    h = user_with_profile(client)
+    doc = _cv_document(client, h)
+    download(client, doc["id"], h)
+    download(client, doc["id"], h, format="docx")
+    folder = storage.get_storage().path(f"users/1/applications/1/documents/{doc['id']}")
+    assert len(list(folder.iterdir())) == 2
+    assert client.delete(f"/documents/{doc['id']}", headers=h).status_code == 204
+    assert not folder.exists()
+
+
+# --- S3 (faked with moto: no real AWS calls)
+
+@pytest.fixture()
+def fake_s3(monkeypatch):
+    import boto3
+    from moto import mock_aws
+
+    from app.config import settings
+    for name, value in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing",
+                        "AWS_SESSION_TOKEN": "testing", "AWS_DEFAULT_REGION": "eu-west-1"}.items():
+        monkeypatch.setenv(name, value)
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="eu-west-1")
+        s3.create_bucket(Bucket="test-docs", CreateBucketConfiguration={"LocationConstraint": "eu-west-1"})
+        monkeypatch.setattr(settings, "storage_backend", "s3")
+        monkeypatch.setattr(settings, "s3_bucket", "test-docs")
+        monkeypatch.setattr(settings, "aws_profile", None)
+        storage.get_storage.cache_clear()
+        yield s3
+        storage.get_storage.cache_clear()
+
+
+def test_s3_files_land_under_the_owners_prefix(client, fake_ai, fake_s3, monkeypatch):
+    renders = []
+    monkeypatch.setattr(render, "html_to_pdf", lambda html: renders.append(1) or b"%PDF-1.7 test")
+    a = user_with_profile(client, "a@example.com", "User A")
+    b = user_with_profile(client, "b@example.com", "User B")
+    doc_a = _cv_document(client, a)
+    doc_b = _cv_document(client, b)
+
+    link = client.get(f"/documents/{doc_a['id']}/download?template=modern", headers=a).json()
+    client.get(f"/documents/{doc_b['id']}/download", headers=b)
+
+    keys = sorted(o["Key"] for o in fake_s3.list_objects_v2(Bucket="test-docs")["Contents"])
+    assert keys == [f"users/1/applications/1/documents/{doc_a['id']}/modern.pdf",
+                    f"users/2/applications/2/documents/{doc_b['id']}/classic.pdf"]
+    head = fake_s3.head_object(Bucket="test-docs", Key=keys[0])
+    assert head["ContentType"] == "application/pdf"
+
+    # A presigned URL for exactly that object, valid for 5 minutes, that downloads under the right name.
+    # Regional host: a URL on the global endpoint is rejected by real S3 for buckets outside us-east-1.
+    assert link["url"].startswith("https://test-docs.s3.eu-west-1.amazonaws.com/")
+    assert f"/{keys[0]}?" in link["url"] and "X-Amz-Expires=300" in link["url"]
+    assert "response-content-disposition=attachment" in link["url"]
+
+    # The second request reuses the stored file.
+    again = client.get(f"/documents/{doc_a['id']}/download?template=modern", headers=a).json()
+    assert again["cached"] is True and len(renders) == 2  # one render per document, none for the repeat
+
+
+def test_s3_one_user_cannot_get_another_users_link(client, fake_ai, fake_s3, monkeypatch):
+    monkeypatch.setattr(render, "html_to_pdf", lambda html: b"%PDF-1.7 test")
+    a = user_with_profile(client, "a@example.com", "User A")
+    doc_a = _cv_document(client, a)
+    client.get(f"/documents/{doc_a['id']}/download", headers=a)
+
+    b = user_with_profile(client, "b@example.com", "User B")
+    r = client.get(f"/documents/{doc_a['id']}/download", headers=b)
+    assert r.status_code == 404  # no link, not even a "forbidden" that would reveal the document exists
+
+
+def test_s3_unreachable_gives_a_clear_503(client, fake_ai, monkeypatch):
+    from botocore.exceptions import NoCredentialsError
+
+    class Unreachable:
+        def exists(self, key):
+            raise storage.StorageError("Document storage isn't reachable. If you're running locally, sign in with: "
+                                       "aws sso login --profile <your profile>") from NoCredentialsError()
+
+    monkeypatch.setattr(storage, "get_storage", lambda: Unreachable())
+    h = user_with_profile(client)
+    doc = _cv_document(client, h)
+    r = client.get(f"/documents/{doc['id']}/download", headers=h)
+    assert r.status_code == 503 and "aws sso login" in r.json()["detail"]
 
 
 def test_download_errors(client, fake_ai, monkeypatch):
@@ -1365,5 +1498,5 @@ def test_cover_letter_download_includes_contact_email(client, fake_letter):
     client.put("/profile", json={"full_name": "Ada Obi", "email": "ada@example.com"}, headers=h)
     app_id = client.post("/applications", json=APPLICATION, headers=h).json()["id"]
     doc = client.post(f"/applications/{app_id}/generate-cover-letter", headers=h).json()
-    r = client.get(f"/documents/{doc['id']}/download?format=docx", headers=h)
-    assert python_docx.Document(io.BytesIO(r.content)).paragraphs[1].text == "ada@example.com"
+    _, f = download(client, doc["id"], h, format="docx")
+    assert python_docx.Document(io.BytesIO(f.content)).paragraphs[1].text == "ada@example.com"

@@ -2,15 +2,16 @@
 import re
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import GeneratedDocument, User
-from app.schemas import CVDocument, GeneratedDocumentOut
+from app.schemas import CVDocument, DownloadLink, GeneratedDocumentOut
 from app.security import get_current_user
-from app.services import cv_document, render
+from app.services import cv_document, render, storage
 
 MEDIA_TYPES = {
     "pdf": "application/pdf",
@@ -40,13 +41,20 @@ def _filename(document: GeneratedDocument, name: str, ext: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", "_".join(parts)).strip("_") + f".{ext}"
 
 
-@router.get("/{doc_id}/download", responses={200: {"content": {t: {} for t in MEDIA_TYPES.values()}}})
-def download_document(doc_id: int, format: Literal["pdf", "docx"] = "pdf",
+@router.get("/{doc_id}/download", response_model=DownloadLink)
+def download_document(doc_id: int, request: Request, format: Literal["pdf", "docx"] = "pdf",
                       template: Literal["classic", "modern", "compact"] = "classic",
                       user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Downloads a CV or cover letter as PDF or Word. CVs come in three templates (classic, modern, compact);
-    cover letters have one matching template, so `template` is ignored for them."""
+    """A short-lived link to the CV or cover letter as PDF or Word. CVs come in three templates (classic,
+    modern, compact); cover letters have one matching template, so `template` is ignored for them.
+
+    The first request renders the file and stores it (S3 or a local folder); later requests reuse it. The link
+    expires after a few minutes and works without logging in, so open or share it straight away.
+    """
     document = _get_own_document(doc_id, user, db)
+    app = document.job_application
+    template_used = template if document.doc_type == "cv" else "letter"
+    key = storage.document_key(app.user_id, app.id, document.id, template_used, format)
 
     if document.doc_type == "cv":
         if not document.data:
@@ -64,13 +72,21 @@ def download_document(doc_id: int, format: Literal["pdf", "docx"] = "pdf",
         make_pdf = lambda: render.html_to_pdf(render.letter_html(document.content, name, contact))  # noqa: E731
         make_docx = lambda: render.letter_docx(document.content, name, contact)  # noqa: E731
 
+    filename = _filename(document, name, format)
     try:
-        content = make_pdf() if format == "pdf" else make_docx()
+        store = storage.get_storage()
+        cached = store.exists(key)
+        if not cached:
+            content = make_pdf() if format == "pdf" else make_docx()
+            store.save(key, content, MEDIA_TYPES[format])
+        url = store.download_url(key, filename, MEDIA_TYPES[format])
     except render.RendererUnavailable as e:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
-    filename = _filename(document, name, format)
-    return Response(content=content, media_type=MEDIA_TYPES[format],
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    except storage.StorageError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+    if url.startswith("/"):  # local storage: make the link absolute
+        url = str(request.base_url).rstrip("/") + url
+    return DownloadLink(url=url, filename=filename, expires_in=settings.download_url_expiry_seconds, cached=cached)
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -78,8 +94,14 @@ def delete_document(doc_id: int, user: User = Depends(get_current_user), db: Ses
     """Deletes one document. Other versions keep their numbers. New documents are numbered after the highest
     remaining version, so deleting the latest version frees its number for the next one."""
     document = _get_own_document(doc_id, user, db)
+    app = document.job_application
+    prefix = storage.document_key(app.user_id, app.id, document.id, "x", "pdf").rsplit("/", 1)[0] + "/"
     db.delete(document)
     db.commit()
+    try:
+        storage.get_storage().delete_prefix(prefix)  # its rendered files go too
+    except storage.StorageError:
+        pass  # the document is deleted; leftover files are only reachable by the owner's key and expire later
 
 
 @router.post("/{doc_id}/mark-final", response_model=GeneratedDocumentOut)
